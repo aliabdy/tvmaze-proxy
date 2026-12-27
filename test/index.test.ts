@@ -112,4 +112,209 @@ describe("TVmaze 1:1 proxy worker", () => {
     expect(response.status).toBe(429);
     expect(response.headers.get("retry-after")).toBe("10");
   });
+
+  it("proxies /static/* image requests to static.tvmaze.com and streams binary bytes", async () => {
+    const imageBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(imageBytes, {
+        status: 200,
+        headers: {
+          "content-type": "image/jpeg",
+          "cache-control": "public, max-age=31536000, immutable",
+          etag: '"img-123"',
+        },
+      }),
+    );
+
+    const request = new Request(
+      "https://proxy.example.com/static/uploads/images/medium_portrait/81/202627.jpg",
+      {
+        headers: { accept: "image/webp,image/*" },
+      },
+    );
+
+    const response = await worker.fetch(request, {});
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const forwarded = fetchMock.mock.calls[0][0] as Request;
+    expect(forwarded.url).toBe(
+      "https://static.tvmaze.com/uploads/images/medium_portrait/81/202627.jpg",
+    );
+    expect(forwarded.headers.get("accept")).toBe("image/webp,image/*");
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("image/jpeg");
+    expect(response.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+    expect(response.headers.get("etag")).toBe('"img-123"');
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(imageBytes);
+  });
+
+  it("proxies /uploads/* requests directly to static.tvmaze.com", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(new Uint8Array([1, 2, 3]), {
+        status: 200,
+        headers: { "content-type": "image/png" },
+      }),
+    );
+
+    const request = new Request(
+      "https://proxy.example.com/uploads/images/original_untouched/1/2345.png?v=2",
+    );
+
+    const response = await worker.fetch(request, {});
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const forwarded = fetchMock.mock.calls[0][0] as Request;
+    expect(forwarded.url).toBe(
+      "https://static.tvmaze.com/uploads/images/original_untouched/1/2345.png?v=2",
+    );
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("image/png");
+  });
+
+  it("does not route lookalike prefixes such as /static-info to static.tvmaze.com", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    await worker.fetch(new Request("https://proxy.example.com/static-info"), {});
+
+    const forwarded = fetchMock.mock.calls[0][0] as Request;
+    expect(forwarded.url).toBe("https://api.tvmaze.com/static-info");
+  });
+
+  it("rewrites static.tvmaze.com image URLs in JSON responses to the proxy", async () => {
+    const rawJson =
+      '{"id":1,"image":{"medium":"https://static.tvmaze.com/uploads/images/medium_portrait/81/202627.jpg",' +
+      '"original":"http://static.tvmaze.com/uploads/images/original_untouched/81/202627.jpg",' +
+      '"escaped":"https:\\/\\/static.tvmaze.com\\/uploads\\/images\\/medium_landscape\\/1\\/2.jpg"},' +
+      '"other":"https://static.tvmaze.com.evil.com/uploads/1.jpg",' +
+      '"_links":{"self":{"href":"https://api.tvmaze.com/shows/1"}}}';
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(rawJson, {
+        status: 200,
+        headers: {
+          "content-type": "application/json; charset=UTF-8",
+          "content-length": String(rawJson.length),
+          "content-encoding": "gzip",
+          etag: '"orig-etag"',
+        },
+      }),
+    );
+
+    const response = await worker.fetch(new Request("https://proxy.example.com/shows/1"), {});
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-length")).toBeNull();
+    expect(response.headers.get("content-encoding")).toBeNull();
+    expect(response.headers.get("etag")).toBeNull();
+    expect(await response.json()).toEqual({
+      id: 1,
+      image: {
+        medium:
+          "https://proxy.example.com/static/uploads/images/medium_portrait/81/202627.jpg",
+        original:
+          "https://proxy.example.com/static/uploads/images/original_untouched/81/202627.jpg",
+        escaped:
+          "https://proxy.example.com/static/uploads/images/medium_landscape/1/2.jpg",
+      },
+      other: "https://static.tvmaze.com.evil.com/uploads/1.jpg",
+      _links: { self: { href: "https://api.tvmaze.com/shows/1" } },
+    });
+  });
+
+  it("allows disabling JSON image URL rewriting via REWRITE_IMAGE_URLS=false", async () => {
+    const payload = {
+      image: {
+        medium: "https://static.tvmaze.com/uploads/images/medium_portrait/81/202627.jpg",
+      },
+    };
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: {
+          "content-type": "application/json",
+          etag: '"keep-me"',
+        },
+      }),
+    );
+
+    const response = await worker.fetch(new Request("https://proxy.example.com/shows/1"), {
+      REWRITE_IMAGE_URLS: "false",
+    });
+
+    expect(response.headers.get("etag")).toBe('"keep-me"');
+    expect(await response.json()).toEqual(payload);
+  });
+
+  it("rewrites Location headers for redirects on /static and /uploads routes", async () => {
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 302,
+          headers: { location: "https://static.tvmaze.com/uploads/images/new.jpg" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 302,
+          headers: { location: "https://static.tvmaze.com/uploads/images/new.jpg" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 302,
+          headers: { location: "https://static.tvmaze.com/images/no-img.png" },
+        }),
+      );
+
+    const fromStatic = await worker.fetch(
+      new Request("https://proxy.example.com/static/uploads/images/old.jpg"),
+      {},
+    );
+    expect(fromStatic.headers.get("location")).toBe(
+      "https://proxy.example.com/static/uploads/images/new.jpg",
+    );
+
+    const fromUploads = await worker.fetch(
+      new Request("https://proxy.example.com/uploads/images/old.jpg"),
+      {},
+    );
+    expect(fromUploads.headers.get("location")).toBe(
+      "https://proxy.example.com/uploads/images/new.jpg",
+    );
+
+    const fromUploadsToOtherStatic = await worker.fetch(
+      new Request("https://proxy.example.com/uploads/images/missing.jpg"),
+      {},
+    );
+    expect(fromUploadsToOtherStatic.headers.get("location")).toBe(
+      "https://proxy.example.com/static/images/no-img.png",
+    );
+  });
+
+  it("handles HEAD requests on JSON endpoints without trying to rewrite a body", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(null, {
+        status: 200,
+        headers: {
+          "content-type": "application/json",
+          "content-length": "512",
+        },
+      }),
+    );
+
+    const response = await worker.fetch(
+      new Request("https://proxy.example.com/shows/1", { method: "HEAD" }),
+      {},
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-length")).toBe("512");
+    expect(response.body).toBeNull();
+  });
 });

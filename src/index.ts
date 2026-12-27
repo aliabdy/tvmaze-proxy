@@ -1,8 +1,13 @@
 export interface Env {
   UPSTREAM_ORIGIN?: string;
+  STATIC_UPSTREAM_ORIGIN?: string;
+  REWRITE_IMAGE_URLS?: string;
 }
 
 const DEFAULT_UPSTREAM_ORIGIN = "https://api.tvmaze.com";
+const DEFAULT_STATIC_UPSTREAM_ORIGIN = "https://static.tvmaze.com";
+const STATIC_ROUTE_PREFIX = "/static";
+const UPLOADS_ROUTE_PREFIX = "/uploads";
 
 const HOP_BY_HOP_HEADERS = new Set([
   "connection",
@@ -14,6 +19,17 @@ const HOP_BY_HOP_HEADERS = new Set([
   "transfer-encoding",
   "upgrade",
 ]);
+
+interface UpstreamTarget {
+  isStatic: boolean;
+  preserveUploadsPrefix: boolean;
+  upstreamOrigin: string;
+  upstreamUrl: string;
+}
+
+function normalizeOrigin(origin: string | undefined, fallback: string): string {
+  return (origin || fallback).replace(/\/+$/, "");
+}
 
 function stripHopByHopHeaders(headers: Headers): Headers {
   const cleaned = new Headers(headers);
@@ -54,15 +70,76 @@ function buildUpstreamHeaders(incoming: Headers): Headers {
   return headers;
 }
 
+function matchesPrefix(pathname: string, prefix: string): boolean {
+  return pathname === prefix || pathname.startsWith(`${prefix}/`);
+}
+
+function resolveUpstreamTarget(
+  incomingUrl: URL,
+  apiUpstreamOrigin: string,
+  staticUpstreamOrigin: string,
+): UpstreamTarget {
+  const { pathname, search } = incomingUrl;
+
+  if (matchesPrefix(pathname, STATIC_ROUTE_PREFIX)) {
+    const upstreamPath = pathname.slice(STATIC_ROUTE_PREFIX.length) || "/";
+    return {
+      isStatic: true,
+      preserveUploadsPrefix: false,
+      upstreamOrigin: staticUpstreamOrigin,
+      upstreamUrl: `${staticUpstreamOrigin}${upstreamPath}${search}`,
+    };
+  }
+
+  if (matchesPrefix(pathname, UPLOADS_ROUTE_PREFIX)) {
+    return {
+      isStatic: true,
+      preserveUploadsPrefix: true,
+      upstreamOrigin: staticUpstreamOrigin,
+      upstreamUrl: `${staticUpstreamOrigin}${pathname}${search}`,
+    };
+  }
+
+  return {
+    isStatic: false,
+    preserveUploadsPrefix: false,
+    upstreamOrigin: apiUpstreamOrigin,
+    upstreamUrl: `${apiUpstreamOrigin}${pathname}${search}`,
+  };
+}
+
 function rewriteLocationHeader(
   location: string,
-  upstreamOrigin: string,
+  target: UpstreamTarget,
+  apiUpstreamOrigin: string,
+  staticUpstreamOrigin: string,
   proxyOrigin: string,
 ): string {
   try {
-    const resolved = new URL(location, upstreamOrigin);
-    if (resolved.origin === upstreamOrigin) {
-      return `${proxyOrigin}${resolved.pathname}${resolved.search}${resolved.hash}`;
+    const resolved = new URL(location, target.upstreamOrigin);
+    const rewriteStatic = () => {
+      const keepUploadsPath =
+        target.preserveUploadsPrefix && matchesPrefix(resolved.pathname, UPLOADS_ROUTE_PREFIX);
+      const prefix = keepUploadsPath ? "" : STATIC_ROUTE_PREFIX;
+      return `${proxyOrigin}${prefix}${resolved.pathname}${resolved.search}${resolved.hash}`;
+    };
+    const rewriteApi = () =>
+      `${proxyOrigin}${resolved.pathname}${resolved.search}${resolved.hash}`;
+
+    if (target.isStatic) {
+      if (resolved.origin === staticUpstreamOrigin) {
+        return rewriteStatic();
+      }
+      if (resolved.origin === apiUpstreamOrigin) {
+        return rewriteApi();
+      }
+    } else {
+      if (resolved.origin === apiUpstreamOrigin) {
+        return rewriteApi();
+      }
+      if (resolved.origin === staticUpstreamOrigin) {
+        return rewriteStatic();
+      }
     }
   } catch {
     // Leave malformed Location headers untouched.
@@ -70,14 +147,66 @@ function rewriteLocationHeader(
   return location;
 }
 
+function shouldRewriteImageUrls(env: Env): boolean {
+  const value = env.REWRITE_IMAGE_URLS?.trim().toLowerCase();
+  return value !== "false" && value !== "0";
+}
+
+function isJsonContentType(contentType: string | null): boolean {
+  if (!contentType) {
+    return false;
+  }
+  const mimeType = contentType.split(";", 1)[0].trim().toLowerCase();
+  return mimeType === "application/json" || mimeType.endsWith("+json");
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function rewriteStaticUrlsInJson(
+  body: string,
+  staticUpstreamOrigin: string,
+  proxyOrigin: string,
+): string {
+  let host: string;
+  try {
+    host = new URL(staticUpstreamOrigin).host;
+  } catch {
+    return body;
+  }
+
+  const escapedHost = escapeRegExp(host);
+  const proxyStaticBase = `${proxyOrigin}${STATIC_ROUTE_PREFIX}`;
+  const escapedProxyStaticBase = proxyStaticBase.replaceAll("/", "\\/");
+
+  const unescapedPattern = new RegExp(
+    `https?:\\/\\/${escapedHost}(?=[/?#"'\\s]|\\\\"|$)`,
+    "gi",
+  );
+  const escapedSlashPattern = new RegExp(
+    `https?:\\\\\\/\\\\\\/${escapedHost}(?=\\\\\\/|[?#"'\\s]|\\\\"|$)`,
+    "gi",
+  );
+
+  return body
+    .replace(unescapedPattern, () => proxyStaticBase)
+    .replace(escapedSlashPattern, () => escapedProxyStaticBase);
+}
+
 export default {
   async fetch(request: Request, env: Env = {}): Promise<Response> {
     const incomingUrl = new URL(request.url);
-    const upstreamOrigin = (env.UPSTREAM_ORIGIN || DEFAULT_UPSTREAM_ORIGIN).replace(
-      /\/+$/,
-      "",
+    const apiUpstreamOrigin = normalizeOrigin(env.UPSTREAM_ORIGIN, DEFAULT_UPSTREAM_ORIGIN);
+    const staticUpstreamOrigin = normalizeOrigin(
+      env.STATIC_UPSTREAM_ORIGIN,
+      DEFAULT_STATIC_UPSTREAM_ORIGIN,
     );
-    const upstreamUrl = `${upstreamOrigin}${incomingUrl.pathname}${incomingUrl.search}`;
+    const target = resolveUpstreamTarget(
+      incomingUrl,
+      apiUpstreamOrigin,
+      staticUpstreamOrigin,
+    );
 
     const method = request.method.toUpperCase();
     const hasBody = method !== "GET" && method !== "HEAD" && request.body !== null;
@@ -93,7 +222,7 @@ export default {
       init.duplex = "half";
     }
 
-    const upstreamRequest = new Request(upstreamUrl, init);
+    const upstreamRequest = new Request(target.upstreamUrl, init);
 
     const upstreamResponse = await fetch(upstreamRequest);
     const responseHeaders = stripHopByHopHeaders(upstreamResponse.headers);
@@ -102,8 +231,47 @@ export default {
     if (location) {
       responseHeaders.set(
         "location",
-        rewriteLocationHeader(location, upstreamOrigin, incomingUrl.origin),
+        rewriteLocationHeader(
+          location,
+          target,
+          apiUpstreamOrigin,
+          staticUpstreamOrigin,
+          incomingUrl.origin,
+        ),
       );
+    }
+
+    const canHaveBody =
+      method !== "HEAD" &&
+      upstreamResponse.body !== null &&
+      upstreamResponse.status !== 204 &&
+      upstreamResponse.status !== 205 &&
+      upstreamResponse.status !== 304;
+
+    if (
+      !target.isStatic &&
+      canHaveBody &&
+      shouldRewriteImageUrls(env) &&
+      isJsonContentType(responseHeaders.get("content-type"))
+    ) {
+      const text = await upstreamResponse.text();
+      const rewritten = rewriteStaticUrlsInJson(
+        text,
+        staticUpstreamOrigin,
+        incomingUrl.origin,
+      );
+
+      responseHeaders.delete("content-length");
+      responseHeaders.delete("content-encoding");
+      if (rewritten !== text) {
+        responseHeaders.delete("etag");
+      }
+
+      return new Response(rewritten, {
+        status: upstreamResponse.status,
+        statusText: upstreamResponse.statusText,
+        headers: responseHeaders,
+      });
     }
 
     return new Response(upstreamResponse.body, {
