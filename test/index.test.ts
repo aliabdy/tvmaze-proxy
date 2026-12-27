@@ -318,3 +318,288 @@ describe("TVmaze 1:1 proxy worker", () => {
     expect(response.body).toBeNull();
   });
 });
+
+function createMockEdgeCache() {
+  const store = new Map<string, Response>();
+  const cache = {
+    match: vi.fn(async (req: RequestInfo | URL) => {
+      const key = typeof req === "string" ? req : req instanceof URL ? req.toString() : req.url;
+      const found = store.get(key);
+      return found ? found.clone() : undefined;
+    }),
+    put: vi.fn(async (req: RequestInfo | URL, res: Response) => {
+      const key = typeof req === "string" ? req : req instanceof URL ? req.toString() : req.url;
+      store.set(key, res.clone());
+    }),
+    delete: vi.fn(async () => false),
+  };
+  return { store, cache };
+}
+
+function createMockKv() {
+  const store = new Map<string, { value: string; expirationTtl?: number }>();
+  const kv = {
+    get: vi.fn(async (key: string, type?: string) => {
+      const item = store.get(key);
+      if (!item) return null;
+      return type === "json" ? JSON.parse(item.value) : item.value;
+    }),
+    put: vi.fn(async (key: string, value: string, options?: { expirationTtl?: number }) => {
+      store.set(key, { value, expirationTtl: options?.expirationTtl });
+    }),
+  } as unknown as KVNamespace;
+  return { store, kv };
+}
+
+describe("TVmaze proxy caching", () => {
+  const originalCaches = (globalThis as { caches?: CacheStorage }).caches;
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    if (originalCaches === undefined) {
+      delete (globalThis as { caches?: CacheStorage }).caches;
+    } else {
+      (globalThis as { caches?: CacheStorage }).caches = originalCaches;
+    }
+  });
+
+  it("caches rewritten API GET responses in Cloudflare Edge Cache and serves HIT on repeat", async () => {
+    const { cache } = createMockEdgeCache();
+    (globalThis as { caches?: unknown }).caches = { default: cache };
+
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          id: 1,
+          image: { medium: "https://static.tvmaze.com/uploads/images/1.jpg" },
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      ),
+    );
+
+    const url = "https://proxy.example.com/shows/1";
+    const first = await worker.fetch(new Request(url), {});
+    expect(first.status).toBe(200);
+    expect(first.headers.get("x-proxy-cache")).toBe("MISS");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(cache.put).toHaveBeenCalledTimes(1);
+    expect(await first.json()).toEqual({
+      id: 1,
+      image: { medium: "https://proxy.example.com/static/uploads/images/1.jpg" },
+    });
+
+    const second = await worker.fetch(new Request(url), {});
+    expect(second.status).toBe(200);
+    expect(second.headers.get("x-proxy-cache")).toBe("HIT");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(await second.json()).toEqual({
+      id: 1,
+      image: { medium: "https://proxy.example.com/static/uploads/images/1.jpg" },
+    });
+  });
+
+  it("caches static image responses in Edge Cache and applies explicit STATIC_CACHE_TTL", async () => {
+    const { cache, store } = createMockEdgeCache();
+    (globalThis as { caches?: unknown }).caches = { default: cache };
+
+    const imageBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(imageBytes, {
+        status: 200,
+        headers: {
+          "content-type": "image/png",
+          "cache-control": "public, max-age=3600",
+        },
+      }),
+    );
+
+    const url = "https://proxy.example.com/static/uploads/images/1.png";
+    const first = await worker.fetch(new Request(url), { STATIC_CACHE_TTL: "86400" });
+    expect(first.headers.get("x-proxy-cache")).toBe("MISS");
+    expect(new Uint8Array(await first.arrayBuffer())).toEqual(imageBytes);
+
+    const cachedEntry = store.get(url);
+    expect(cachedEntry?.headers.get("cache-control")).toBe("public, max-age=3600, s-maxage=86400");
+
+    const second = await worker.fetch(new Request(url), { STATIC_CACHE_TTL: "86400" });
+    expect(second.headers.get("x-proxy-cache")).toBe("HIT");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(new Uint8Array(await second.arrayBuffer())).toEqual(imageBytes);
+  });
+
+  it("bypasses cache for authenticated requests, non-GET requests, and CACHE_ENABLED=false", async () => {
+    const { cache } = createMockEdgeCache();
+    (globalThis as { caches?: unknown }).caches = { default: cache };
+
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    const authRes = await worker.fetch(
+      new Request("https://proxy.example.com/v1/user/follows/shows", {
+        headers: { authorization: "Bearer token" },
+      }),
+      {},
+    );
+    expect(authRes.headers.get("x-proxy-cache")).toBe("BYPASS");
+
+    const postRes = await worker.fetch(
+      new Request("https://proxy.example.com/shows/1", { method: "POST" }),
+      {},
+    );
+    expect(postRes.headers.get("x-proxy-cache")).toBe("BYPASS");
+
+    const disabledRes = await worker.fetch(
+      new Request("https://proxy.example.com/shows/1"),
+      { CACHE_ENABLED: "false" },
+    );
+    expect(disabledRes.headers.get("x-proxy-cache")).toBe("BYPASS");
+
+    const zeroTtlRes = await worker.fetch(
+      new Request("https://proxy.example.com/shows/1"),
+      { API_CACHE_TTL: "0" },
+    );
+    expect(zeroTtlRes.headers.get("x-proxy-cache")).toBe("BYPASS");
+
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(cache.match).not.toHaveBeenCalled();
+    expect(cache.put).not.toHaveBeenCalled();
+  });
+
+  it("does not cache 429, 500, or Cache-Control: private/no-store responses", async () => {
+    const { cache } = createMockEdgeCache();
+    (globalThis as { caches?: unknown }).caches = { default: cache };
+
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response("rate limited", { status: 429 }))
+      .mockResolvedValueOnce(new Response("server error", { status: 500 }))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ secret: true }), {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "cache-control": "private, max-age=60",
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ fresh: true }), {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "cache-control": "no-store",
+          },
+        }),
+      );
+
+    await worker.fetch(new Request("https://proxy.example.com/shows/1"), {});
+    await worker.fetch(new Request("https://proxy.example.com/shows/2"), {});
+    await worker.fetch(new Request("https://proxy.example.com/shows/3"), {});
+    await worker.fetch(new Request("https://proxy.example.com/shows/4"), {});
+
+    expect(cache.put).not.toHaveBeenCalled();
+  });
+
+  it("uses optional CACHE_KV for API responses (works without Edge Cache, e.g. on workers.dev)", async () => {
+    const { kv, store } = createMockKv();
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ id: 42, name: "Test Show" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    const url = "https://tvmaze.example.workers.dev/shows/42";
+    const first = await worker.fetch(new Request(url), {
+      CACHE_KV: kv,
+      API_CACHE_TTL: "1800",
+    });
+    expect(first.headers.get("x-proxy-cache")).toBe("MISS");
+    expect(await first.json()).toEqual({ id: 42, name: "Test Show" });
+    expect(store.size).toBe(1);
+    const stored = [...store.values()][0];
+    expect(stored.expirationTtl).toBe(1800);
+
+    const second = await worker.fetch(new Request(url), {
+      CACHE_KV: kv,
+      API_CACHE_TTL: "1800",
+    });
+    expect(second.headers.get("x-proxy-cache")).toBe("HIT-KV");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(await second.json()).toEqual({ id: 42, name: "Test Show" });
+  });
+
+  it("does not store static image responses in CACHE_KV", async () => {
+    const { kv, store } = createMockKv();
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(new Uint8Array([1, 2, 3]), {
+        status: 200,
+        headers: { "content-type": "image/jpeg" },
+      }),
+    );
+
+    const res = await worker.fetch(
+      new Request("https://tvmaze.example.workers.dev/static/uploads/images/1.jpg"),
+      { CACHE_KV: kv },
+    );
+    expect(res.status).toBe(200);
+    expect(store.size).toBe(0);
+  });
+
+  it("schedules cache writes via ctx.waitUntil when ExecutionContext is provided", async () => {
+    const { cache } = createMockEdgeCache();
+    (globalThis as { caches?: unknown }).caches = { default: cache };
+
+    const waitUntilPromises: Promise<unknown>[] = [];
+    const ctx = {
+      waitUntil: vi.fn((p: Promise<unknown>) => {
+        waitUntilPromises.push(p);
+      }),
+      passThroughOnException: vi.fn(),
+    } as unknown as ExecutionContext;
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ id: 7 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    const res = await worker.fetch(new Request("https://proxy.example.com/shows/7"), {}, ctx);
+    expect(res.headers.get("x-proxy-cache")).toBe("MISS");
+    expect(ctx.waitUntil).toHaveBeenCalledTimes(1);
+    await Promise.all(waitUntilPromises);
+    expect(cache.put).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls through to upstream gracefully if CACHE_KV throws", async () => {
+    const brokenKv = {
+      get: vi.fn(async () => {
+        throw new Error("KV read failed");
+      }),
+      put: vi.fn(async () => {
+        throw new Error("KV write quota exceeded");
+      }),
+    } as unknown as KVNamespace;
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    const res = await worker.fetch(new Request("https://proxy.example.com/shows/1"), {
+      CACHE_KV: brokenKv,
+    });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-proxy-cache")).toBe("MISS");
+    expect(await res.json()).toEqual({ ok: true });
+  });
+});

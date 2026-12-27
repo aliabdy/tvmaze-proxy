@@ -2,12 +2,21 @@ export interface Env {
   UPSTREAM_ORIGIN?: string;
   STATIC_UPSTREAM_ORIGIN?: string;
   REWRITE_IMAGE_URLS?: string;
+  CACHE_ENABLED?: string;
+  API_CACHE_TTL?: string;
+  STATIC_CACHE_TTL?: string;
+  CACHE_KV?: KVNamespace;
 }
 
 const DEFAULT_UPSTREAM_ORIGIN = "https://api.tvmaze.com";
 const DEFAULT_STATIC_UPSTREAM_ORIGIN = "https://static.tvmaze.com";
 const STATIC_ROUTE_PREFIX = "/static";
 const UPLOADS_ROUTE_PREFIX = "/uploads";
+const DEFAULT_API_CACHE_TTL = 3600; // 1 hour
+const DEFAULT_STATIC_CACHE_TTL = 604800; // 7 days
+const MIN_KV_CACHE_TTL = 60;
+const MAX_KV_CACHE_BYTES = 1_048_576; // 1 MiB
+const CACHEABLE_STATUS_CODES = new Set([200, 301, 308]);
 
 const HOP_BY_HOP_HEADERS = new Set([
   "connection",
@@ -25,6 +34,13 @@ interface UpstreamTarget {
   preserveUploadsPrefix: boolean;
   upstreamOrigin: string;
   upstreamUrl: string;
+}
+
+interface CachedKvEntry {
+  status: number;
+  statusText: string;
+  headers: [string, string][];
+  body: string;
 }
 
 function normalizeOrigin(origin: string | undefined, fallback: string): string {
@@ -152,6 +168,109 @@ function shouldRewriteImageUrls(env: Env): boolean {
   return value !== "false" && value !== "0";
 }
 
+function isCacheEnabled(env: Env): boolean {
+  const value = env.CACHE_ENABLED?.trim().toLowerCase();
+  return value !== "false" && value !== "0";
+}
+
+function parseCacheTtl(value: string | undefined, fallback: number): {
+  ttl: number;
+  isExplicit: boolean;
+} {
+  if (value === undefined || value.trim() === "") {
+    return { ttl: fallback, isExplicit: false };
+  }
+  const parsed = Number.parseInt(value.trim(), 10);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return { ttl: fallback, isExplicit: false };
+  }
+  return { ttl: parsed, isExplicit: true };
+}
+
+function isRequestCacheable(request: Request, env: Env, ttl: number): boolean {
+  if (!isCacheEnabled(env) || ttl <= 0) {
+    return false;
+  }
+  if (request.method.toUpperCase() !== "GET") {
+    return false;
+  }
+  if (request.headers.has("authorization") || request.headers.has("cookie")) {
+    return false;
+  }
+  return true;
+}
+
+function isResponseCacheable(status: number, headers: Headers): boolean {
+  if (!CACHEABLE_STATUS_CODES.has(status)) {
+    return false;
+  }
+  if (headers.has("set-cookie")) {
+    return false;
+  }
+  const cacheControl = headers.get("cache-control")?.toLowerCase() ?? "";
+  if (cacheControl.includes("no-store") || cacheControl.includes("private")) {
+    return false;
+  }
+  return true;
+}
+
+function getDefaultEdgeCache(): Cache | undefined {
+  const cacheStorage = (globalThis as { caches?: CacheStorage }).caches;
+  return cacheStorage?.default;
+}
+
+function buildEdgeCacheHeaders(headers: Headers, ttl: number, isExplicitTtl: boolean): Headers {
+  const result = new Headers(headers);
+  result.delete("x-proxy-cache");
+
+  const existing = result.get("cache-control");
+  if (!existing) {
+    result.set("cache-control", `public, max-age=${ttl}`);
+    return result;
+  }
+
+  const lower = existing.toLowerCase();
+  const hasMaxAge = /\b(s-)?max-age\s*=/.test(lower);
+  if (!hasMaxAge) {
+    result.set("cache-control", `${existing}, max-age=${ttl}`);
+  } else if (isExplicitTtl) {
+    const withoutSMaxAge = existing
+      .split(",")
+      .map((part) => part.trim())
+      .filter((part) => part && !/^s-maxage\s*=/i.test(part));
+    withoutSMaxAge.push(`s-maxage=${ttl}`);
+    result.set("cache-control", withoutSMaxAge.join(", "));
+  }
+
+  return result;
+}
+
+function buildKvCacheKey(incomingUrl: URL, rewriteImageUrls: boolean): string {
+  return `v1:${rewriteImageUrls ? "rw" : "raw"}:${incomingUrl.toString()}`;
+}
+
+function withCacheStatusHeader(response: Response, status: string): Response {
+  const headers = new Headers(response.headers);
+  headers.set("x-proxy-cache", status);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+function runBackground(ctx: ExecutionContext | undefined, promise: Promise<unknown>): Promise<void> {
+  const safePromise = promise.then(
+    () => undefined,
+    () => undefined,
+  );
+  if (ctx) {
+    ctx.waitUntil(safePromise);
+    return Promise.resolve();
+  }
+  return safePromise;
+}
+
 function isJsonContentType(contentType: string | null): boolean {
   if (!contentType) {
     return false;
@@ -195,7 +314,11 @@ function rewriteStaticUrlsInJson(
 }
 
 export default {
-  async fetch(request: Request, env: Env = {}): Promise<Response> {
+  async fetch(
+    request: Request,
+    env: Env = {},
+    ctx?: ExecutionContext,
+  ): Promise<Response> {
     const incomingUrl = new URL(request.url);
     const apiUpstreamOrigin = normalizeOrigin(env.UPSTREAM_ORIGIN, DEFAULT_UPSTREAM_ORIGIN);
     const staticUpstreamOrigin = normalizeOrigin(
@@ -207,6 +330,62 @@ export default {
       apiUpstreamOrigin,
       staticUpstreamOrigin,
     );
+
+    const { ttl, isExplicit: isExplicitTtl } = target.isStatic
+      ? parseCacheTtl(env.STATIC_CACHE_TTL, DEFAULT_STATIC_CACHE_TTL)
+      : parseCacheTtl(env.API_CACHE_TTL, DEFAULT_API_CACHE_TTL);
+    const rewriteUrls = shouldRewriteImageUrls(env);
+    const canCacheRequest = isRequestCacheable(request, env, ttl);
+    const edgeCache = canCacheRequest ? getDefaultEdgeCache() : undefined;
+    const edgeCacheKey = canCacheRequest
+      ? new Request(incomingUrl.toString(), { method: "GET" })
+      : undefined;
+    const kvCacheKey =
+      canCacheRequest && !target.isStatic && env.CACHE_KV
+        ? buildKvCacheKey(incomingUrl, rewriteUrls)
+        : undefined;
+
+    if (edgeCache && edgeCacheKey) {
+      try {
+        const cached = await edgeCache.match(edgeCacheKey);
+        if (cached) {
+          return withCacheStatusHeader(cached, "HIT");
+        }
+      } catch {
+        // Ignore edge cache read failures and fall through to KV/upstream.
+      }
+    }
+
+    if (kvCacheKey && env.CACHE_KV) {
+      try {
+        const kvEntry = await env.CACHE_KV.get<CachedKvEntry>(kvCacheKey, "json");
+        if (kvEntry) {
+          const kvHeaders = new Headers(kvEntry.headers);
+          const body = kvEntry.status === 204 || kvEntry.status === 205 || kvEntry.status === 304
+            ? null
+            : kvEntry.body;
+          const kvResponse = new Response(body, {
+            status: kvEntry.status,
+            statusText: kvEntry.statusText,
+            headers: kvHeaders,
+          });
+
+          if (edgeCache && edgeCacheKey) {
+            const edgeHeaders = buildEdgeCacheHeaders(kvHeaders, ttl, isExplicitTtl);
+            const edgeCopy = new Response(body, {
+              status: kvEntry.status,
+              statusText: kvEntry.statusText,
+              headers: edgeHeaders,
+            });
+            await runBackground(ctx, edgeCache.put(edgeCacheKey, edgeCopy));
+          }
+
+          return withCacheStatusHeader(kvResponse, "HIT-KV");
+        }
+      } catch {
+        // Ignore KV read failures and fall through to upstream.
+      }
+    }
 
     const method = request.method.toUpperCase();
     const hasBody = method !== "GET" && method !== "HEAD" && request.body !== null;
@@ -248,10 +427,13 @@ export default {
       upstreamResponse.status !== 205 &&
       upstreamResponse.status !== 304;
 
+    let responseBody: BodyInit | null = upstreamResponse.body;
+    let bufferedTextBody: string | undefined;
+
     if (
       !target.isStatic &&
       canHaveBody &&
-      shouldRewriteImageUrls(env) &&
+      rewriteUrls &&
       isJsonContentType(responseHeaders.get("content-type"))
     ) {
       const text = await upstreamResponse.text();
@@ -267,17 +449,67 @@ export default {
         responseHeaders.delete("etag");
       }
 
-      return new Response(rewritten, {
-        status: upstreamResponse.status,
-        statusText: upstreamResponse.statusText,
-        headers: responseHeaders,
-      });
+      responseBody = rewritten;
+      bufferedTextBody = rewritten;
     }
 
-    return new Response(upstreamResponse.body, {
+    const shouldCacheResponse =
+      canCacheRequest && isResponseCacheable(upstreamResponse.status, responseHeaders);
+
+    const finalResponse = new Response(responseBody, {
       status: upstreamResponse.status,
       statusText: upstreamResponse.statusText,
       headers: responseHeaders,
     });
+
+    if (shouldCacheResponse) {
+      const cacheWrites: Promise<unknown>[] = [];
+
+      if (edgeCache && edgeCacheKey) {
+        const edgeHeaders = buildEdgeCacheHeaders(responseHeaders, ttl, isExplicitTtl);
+        const edgeCopy = new Response(
+          bufferedTextBody !== undefined ? bufferedTextBody : finalResponse.clone().body,
+          {
+            status: finalResponse.status,
+            statusText: finalResponse.statusText,
+            headers: edgeHeaders,
+          },
+        );
+        cacheWrites.push(edgeCache.put(edgeCacheKey, edgeCopy));
+      }
+
+      if (kvCacheKey && env.CACHE_KV && ttl >= MIN_KV_CACHE_TTL) {
+        const kvBodyPromise =
+          bufferedTextBody !== undefined
+            ? Promise.resolve(bufferedTextBody)
+            : canHaveBody
+              ? finalResponse.clone().text()
+              : Promise.resolve("");
+
+        const kvHeaders = buildEdgeCacheHeaders(responseHeaders, ttl, isExplicitTtl);
+        cacheWrites.push(
+          kvBodyPromise.then((bodyText) => {
+            if (bodyText.length > MAX_KV_CACHE_BYTES) {
+              return;
+            }
+            const entry: CachedKvEntry = {
+              status: finalResponse.status,
+              statusText: finalResponse.statusText,
+              headers: [...kvHeaders.entries()],
+              body: bodyText,
+            };
+            return env.CACHE_KV!.put(kvCacheKey, JSON.stringify(entry), {
+              expirationTtl: ttl,
+            });
+          }),
+        );
+      }
+
+      if (cacheWrites.length > 0) {
+        await runBackground(ctx, Promise.allSettled(cacheWrites));
+      }
+    }
+
+    return withCacheStatusHeader(finalResponse, canCacheRequest ? "MISS" : "BYPASS");
   },
 } satisfies ExportedHandler<Env>;

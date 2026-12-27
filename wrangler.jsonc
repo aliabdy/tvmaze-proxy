@@ -5,6 +5,12 @@
   "compatibility_date": "2025-01-01",
   "vars": {
     "UPSTREAM_ORIGIN": "https://api.tvmaze.com",
-    "STATIC_UPSTREAM_ORIGIN": "https://static.tvmaze.com"
+    "STATIC_UPSTREAM_ORIGIN": "https://static.tvmaze.com",
+    "API_CACHE_TTL": "3600",
+    "STATIC_CACHE_TTL": "604800"
   }
+  // Optional: bind a KV namespace for global API caching (also enables caching on *.workers.dev)
+  // "kv_namespaces": [
+  //   { "binding": "CACHE_KV", "id": "<your-kv-namespace-id>" }
+  // ]
 }
